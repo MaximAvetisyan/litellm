@@ -9,6 +9,9 @@ def uses_dedicated_budget_email(type: str) -> bool:
 
 
 def uses_generic_budget_email(trigger: str, event: str) -> bool:
+    """A soft budget projection never rejects requests, so the generic crossing email would lie about it."""
+    if "projected_limit_exceeded" in (trigger, event):
+        return False
     return event == "budget_crossed" or not (uses_dedicated_budget_email(trigger) or uses_dedicated_budget_email(event))
 
 

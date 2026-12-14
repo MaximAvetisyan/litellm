@@ -7,6 +7,7 @@ from litellm.integrations.SlackAlerting.budget_alert_types import (
     SoftBudgetAlert,
     TokenBudgetAlert,
     get_budget_entity_id,
+    uses_generic_budget_email,
 )
 from litellm.proxy._types import CallInfo, Litellm_EntityType
 
@@ -129,3 +130,20 @@ class TestTokenBudgetAlert:
 def test_budget_delivery_identity_uses_the_entity_policy(group: Litellm_EntityType, field: str, expected: str) -> None:
     caller: Final = CallInfo(spend=2, token="calling-key", user_id="member", team_id="calling-team", event_group=group)
     assert get_budget_entity_id(caller.model_copy(update={field: "budget-owner"})) == expected
+
+
+@pytest.mark.parametrize(
+    "trigger,event,expected",
+    [
+        ("projected_limit_exceeded", "projected_limit_exceeded", False),
+        ("projected_limit_exceeded", "threshold_crossed", False),
+        ("projected_limit_exceeded", "budget_crossed", False),
+        ("token_budget", "budget_crossed", True),
+        ("token_budget", "threshold_crossed", True),
+        ("soft_budget", "soft_budget_crossed", False),
+        ("soft_budget", "budget_crossed", True),
+        ("max_budget_alert", "max_budget_alert", False),
+    ],
+)
+def test_uses_generic_budget_email(trigger: str, event: str, expected: bool) -> None:
+    assert uses_generic_budget_email(trigger, event) is expected
