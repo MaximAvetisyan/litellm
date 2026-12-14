@@ -99,6 +99,37 @@ else:
 
 _BudgetChatTransport: TypeAlias = Literal["webhook", "ms_teams", "slack"]
 
+_SOFT_BUDGET_EMAIL_ENTITY_GROUPS: Final = frozenset(
+    {
+        Litellm_EntityType.KEY,
+        Litellm_EntityType.USER,
+        Litellm_EntityType.TEAM,
+        Litellm_EntityType.TEAM_MEMBER,
+        Litellm_EntityType.PROJECT,
+    }
+)
+
+
+class BudgetEmailSender(Protocol):
+    async def __call__(
+        self,
+        receiver_email: str | None = None,
+        subject: str | None = None,
+        html: str | None = None,
+        message_id: str | None = None,
+    ) -> bool: ...
+
+
+async def _send_budget_email_via_smtp(
+    receiver_email: str | None = None,
+    subject: str | None = None,
+    html: str | None = None,
+    message_id: str | None = None,
+) -> bool:
+    from litellm.proxy.utils import send_email
+
+    return await send_email(receiver_email=receiver_email, subject=subject, html=html, message_id=message_id)
+
 
 def _destination_digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
@@ -162,6 +193,7 @@ class SlackAlerting(CustomBatchLogger):
         alert_type_config: dict[str, dict] | None = None,
         async_http_handler: AsyncHTTPHandler | None = None,
         budget_email_recipient_resolver: Callable[[WebhookEvent], Awaitable[tuple[str, ...]]] = budget_email_recipients,
+        budget_email_sender: BudgetEmailSender = _send_budget_email_via_smtp,
         budget_recipient_cache_timer: Callable[[], float] = time.monotonic,
         **kwargs,
     ):
@@ -200,6 +232,7 @@ class SlackAlerting(CustomBatchLogger):
         )
         self._budget_email_delivery: Final = BudgetDelivery(self.internal_usage_cache)
         self._budget_email_recipient_resolver: Final = budget_email_recipient_resolver
+        self._budget_email_sender: Final = budget_email_sender
         self._budget_team_recipient_cache: Final[TTLCache[str, tuple[str, ...]]] = TTLCache(
             maxsize=128, ttl=5, timer=budget_recipient_cache_timer
         )
@@ -675,28 +708,10 @@ class SlackAlerting(CustomBatchLogger):
                 include_budget_email and "email" in self.alerting
             ):
                 return
-            webhook_event: Final = WebhookEvent(
+            webhook_event: Final = self._budget_webhook_event(
+                user_info=user_info,
                 event=event,
                 event_message=event_message,
-                spend=user_info.spend,
-                max_budget=user_info.max_budget,
-                soft_budget=user_info.soft_budget,
-                token=user_info.token,
-                customer_id=user_info.customer_id,
-                user_id=user_info.user_id,
-                team_id=user_info.team_id,
-                team_alias=user_info.team_alias,
-                organization_id=user_info.organization_id,
-                project_id=user_info.project_id,
-                user_email=user_info.user_email,
-                key_alias=user_info.key_alias,
-                tag=user_info.tag,
-                model_access_group=user_info.model_access_group,
-                projected_exceeded_date=user_info.projected_exceeded_date,
-                projected_spend=user_info.projected_spend,
-                event_group=user_info.event_group,
-                alert_emails=user_info.alert_emails,
-                max_budget_alert_emails=user_info.max_budget_alert_emails,
             )
             await self.send_alert(
                 message=event_message + "\n\n" + user_info_str,
@@ -709,6 +724,60 @@ class SlackAlerting(CustomBatchLogger):
 
             return
         return
+
+    def _budget_webhook_event(
+        self,
+        user_info: CallInfo,
+        event: Literal["budget_crossed", "threshold_crossed", "soft_budget_crossed", "projected_limit_exceeded"],
+        event_message: str,
+    ) -> WebhookEvent:
+        return WebhookEvent(
+            event=event,
+            event_message=event_message,
+            spend=user_info.spend,
+            max_budget=user_info.max_budget,
+            soft_budget=user_info.soft_budget,
+            token=user_info.token,
+            customer_id=user_info.customer_id,
+            user_id=user_info.user_id,
+            team_id=user_info.team_id,
+            team_alias=user_info.team_alias,
+            organization_id=user_info.organization_id,
+            project_id=user_info.project_id,
+            user_email=user_info.user_email,
+            key_alias=user_info.key_alias,
+            tag=user_info.tag,
+            model_access_group=user_info.model_access_group,
+            projected_exceeded_date=user_info.projected_exceeded_date,
+            projected_spend=user_info.projected_spend,
+            event_group=user_info.event_group,
+            alert_emails=user_info.alert_emails,
+            max_budget_alert_emails=user_info.max_budget_alert_emails,
+        )
+
+    async def send_soft_budget_email(self, user_info: CallInfo) -> None:
+        """Send a soft budget email through the OSS SMTP budget delivery path."""
+        if user_info.event_group not in _SOFT_BUDGET_EMAIL_ENTITY_GROUPS:
+            return
+        if user_info.soft_budget is None or user_info.spend < user_info.soft_budget:
+            return
+        event_message: Final = f"Soft Budget Crossed: Total Soft Budget:`{user_info.soft_budget}`"
+        webhook_event: Final = self._budget_webhook_event(
+            user_info=user_info,
+            event="soft_budget_crossed",
+            event_message=event_message,
+        )
+        identity: Final = "budget_alerts:v2:" + _destination_digest(
+            json.dumps((webhook_event.event_group.value, webhook_event.event, get_budget_entity_id(webhook_event)))
+        )
+        await self._deliver_budget_event(
+            webhook_event,
+            event_message,
+            "High",
+            identity,
+            include_email=True,
+            include_chat=False,
+        )
 
     def _get_event_and_event_message(
         self,
@@ -1475,8 +1544,10 @@ Model Info:
         level: Literal["Low", "Medium", "High"],
         identity: str,
         include_email: bool,
+        include_chat: bool = True,
+        email_enabled: bool = True,
     ) -> None:
-        alerting: Final = self.alerting or ()
+        alerting: Final = (self.alerting or ()) if include_chat else ()
         chat_message: Final = self._format_chat_message(message, level, AlertType.budget_alerts, {}, {})
         redis: Final = self.internal_usage_cache.redis_cache
         lease: Final = RedisDeliveryLease(redis) if redis is not None else None
@@ -1515,7 +1586,7 @@ Model Info:
                 if "slack" in alerting
                 else ()
             ),
-            *((self._deliver_budget_emails(event, identity, lease),) if include_email and "email" in alerting else ()),
+            *((self._deliver_budget_emails(event, identity, lease),) if include_email and email_enabled else ()),
         )
 
     def _budget_webhooks(self) -> tuple[str, ...]:
@@ -1598,19 +1669,19 @@ Model Info:
     async def _resolve_budget_email_recipients(self, event: WebhookEvent) -> tuple[str, ...]:
         """Reuse successful Team membership snapshots for five seconds, bounded to 128 teams per instance."""
         team_id: Final = event.team_id if event.event_group == Litellm_EntityType.TEAM else None
-        cached: Final = self._budget_team_recipient_cache.get(team_id) if team_id is not None else None
+        cache_key: Final = f"{team_id}:{event.event}" if team_id is not None else None
+        cached: Final = self._budget_team_recipient_cache.get(cache_key) if cache_key is not None else None
         if cached is not None:
             return cached
         addresses: Final = tuple(
             dict.fromkeys(await asyncio.wait_for(self._budget_email_recipient_resolver(event), timeout=10))
         )
-        if team_id is not None:
-            self._budget_team_recipient_cache[team_id] = addresses
+        if cache_key is not None:
+            self._budget_team_recipient_cache[cache_key] = addresses
         return addresses
 
     async def _send_budget_email(self, event: WebhookEvent, address: str, identity: str) -> DeliveryOutcome:
         from litellm.proxy.proxy_server import premium_user
-        from litellm.proxy.utils import send_email
 
         await self._check_if_using_premium_email_feature(
             premium_user,
@@ -1620,7 +1691,9 @@ Model Info:
         subject, html = render_budget_email(event)
 
         async def send(message_id: str) -> bool:
-            return await send_email(receiver_email=address, subject=subject, html=html, message_id=message_id)
+            return await self._budget_email_sender(
+                receiver_email=address, subject=subject, html=html, message_id=message_id
+            )
 
         accepted: Final = await send_budget_reminder(
             self.internal_usage_cache,
@@ -1671,6 +1744,7 @@ Model Info:
                 level,
                 identity,
                 include_budget_email and not uses_dedicated_budget_email(user_info.event),
+                email_enabled="email" in self.alerting,
             )
             return
         if "slack" not in self.alerting and MS_TEAMS_ALERTING_DESTINATION not in self.alerting:

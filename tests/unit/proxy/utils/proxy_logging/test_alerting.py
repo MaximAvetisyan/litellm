@@ -158,12 +158,90 @@ async def test_budget_alerts_soft_budget_with_alert_emails_bypasses_global(proxy
     proxy_logging.slack_alerting_instance.budget_alerts.assert_not_called()
 
 
+def _soft_budget_info(
+    event_group: Litellm_EntityType = Litellm_EntityType.KEY,
+    alert_emails: list[str] | None = None,
+) -> CallInfo:
+    return CallInfo(
+        spend=2.0,
+        max_budget=10.0,
+        soft_budget=1.0,
+        token="tok",
+        user_id="u1",
+        team_id="t1",
+        user_email="owner@example.com",
+        event_group=event_group,
+        alert_emails=alert_emails,
+    )
+
+
+@pytest.mark.asyncio
+async def test_budget_alerts_soft_budget_uses_oss_email_when_enterprise_logger_absent(proxy_logging):
+    proxy_logging.alerting = ["email"]
+    proxy_logging.email_logging_instance = None
+    proxy_logging.slack_alerting_instance = MagicMock(
+        budget_alerts=AsyncMock(),
+        send_soft_budget_email=AsyncMock(),
+    )
+    info = _soft_budget_info()
+
+    await proxy_logging.budget_alerts(type="soft_budget", user_info=info)
+
+    proxy_logging.slack_alerting_instance.send_soft_budget_email.assert_awaited_once_with(user_info=info)
+
+
+@pytest.mark.asyncio
+async def test_budget_alerts_soft_budget_skips_oss_email_when_enterprise_logger_present(proxy_logging):
+    proxy_logging.alerting = ["email"]
+    proxy_logging.email_logging_instance = MagicMock(budget_alerts=AsyncMock())
+    proxy_logging.slack_alerting_instance = MagicMock(
+        budget_alerts=AsyncMock(),
+        send_soft_budget_email=AsyncMock(),
+    )
+    info = _soft_budget_info()
+
+    await proxy_logging.budget_alerts(type="soft_budget", user_info=info)
+
+    proxy_logging.email_logging_instance.budget_alerts.assert_awaited_once()
+    proxy_logging.slack_alerting_instance.send_soft_budget_email.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_budget_alerts_team_soft_budget_emails_bypass_global_alerting_in_oss(proxy_logging):
+    proxy_logging.alerting = None
+    proxy_logging.email_logging_instance = None
+    proxy_logging.slack_alerting_instance = MagicMock(
+        budget_alerts=AsyncMock(),
+        send_soft_budget_email=AsyncMock(),
+    )
+    info = _soft_budget_info(event_group=Litellm_EntityType.TEAM, alert_emails=["lead@example.com"])
+
+    await proxy_logging.budget_alerts(type="soft_budget", user_info=info)
+
+    proxy_logging.slack_alerting_instance.send_soft_budget_email.assert_awaited_once_with(user_info=info)
+    proxy_logging.slack_alerting_instance.budget_alerts.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_budget_alerts_key_soft_budget_without_email_alerting_skips_oss_email(proxy_logging):
+    proxy_logging.alerting = ["slack"]
+    proxy_logging.email_logging_instance = None
+    proxy_logging.slack_alerting_instance = MagicMock(
+        budget_alerts=AsyncMock(),
+        send_soft_budget_email=AsyncMock(),
+    )
+    info = _soft_budget_info()
+
+    await proxy_logging.budget_alerts(type="soft_budget", user_info=info)
+
+    proxy_logging.slack_alerting_instance.budget_alerts.assert_awaited_once()
+    proxy_logging.slack_alerting_instance.send_soft_budget_email.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_budget_alerts_slack_failure_is_reported_without_escaping_dispatch(proxy_logging, caplog):
     proxy_logging.alerting = ["slack"]
-    proxy_logging.slack_alerting_instance = MagicMock(
-        budget_alerts=AsyncMock(side_effect=ConnectionError("slack"))
-    )
+    proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=AsyncMock(side_effect=ConnectionError("slack")))
     proxy_logging.email_logging_instance = None
     await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
     assert "Budget alert dispatch failed (ConnectionError)" in caplog.text
@@ -352,18 +430,16 @@ async def test_failure_handler_with_capture_exception_invoked(proxy_logging, mon
 async def test_failure_handler_propagates_service_logging_error_raises(proxy_logging, monkeypatch):
     proxy_logging.alert_types = [AlertType.db_exceptions]
     proxy_logging.alerting_handler = AsyncMock()
-    proxy_logging.service_logging_obj = MagicMock(
-        async_service_failure_hook=AsyncMock(side_effect=RuntimeError("svc"))
-    )
+    proxy_logging.service_logging_obj = MagicMock(async_service_failure_hook=AsyncMock(side_effect=RuntimeError("svc")))
     monkeypatch.setattr(litellm_logging, "capture_exception", None)
     with pytest.raises(RuntimeError):
-        await proxy_logging.failure_handler(
-            original_exception=Exception("x"), duration=0.0, call_type="db_read"
-        )
+        await proxy_logging.failure_handler(original_exception=Exception("x"), duration=0.0, call_type="db_read")
 
 
 @pytest.mark.asyncio
-async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispatch(proxy_logging: ProxyLogging) -> None:
+async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispatch(
+    proxy_logging: ProxyLogging,
+) -> None:
     proxy_logging.alerting = ["webhook", "email"]
     webhook: Final = AsyncMock()
     email: Final = AsyncMock()

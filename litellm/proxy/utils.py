@@ -5081,6 +5081,11 @@ class ProxyLogging:
                 else ()
             ),
             *(
+                (self.slack_alerting_instance.send_soft_budget_email(user_info=user_info),)
+                if type == "soft_budget" and should_send_email and self.email_logging_instance is None
+                else ()
+            ),
+            *(
                 (self.email_logging_instance.budget_alerts(type=type, user_info=user_info),)
                 if should_send_email and self.email_logging_instance is not None
                 else ()
